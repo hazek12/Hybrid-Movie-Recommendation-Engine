@@ -1,0 +1,87 @@
+name: Sync to Hugging Face Hub
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  sync-to-hub:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install huggingface_hub
+
+      - name: Validate Python syntax before Space sync
+        run: python -m compileall backend etl airflow scripts frontend/streamlit_app.py manage.py tests
+
+      - name: Stamp app revision
+        run: |
+          echo "${GITHUB_SHA}" > REVISION
+          git add -f REVISION
+          echo "ENV NOVA_APP_COMMIT=${GITHUB_SHA}" >> Dockerfile
+
+      - name: Deploy to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -c "
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ['HF_TOKEN'])
+          print('Uploading repository to Hugging Face Spaces...')
+          api.upload_folder(
+              folder_path='.',
+              repo_id='pavanbadempet/movie-rec-api',
+              repo_type='space',
+              ignore_patterns=[
+                  '.git/*',
+                  '.github/*',
+                  # Binary model files (HF requires Xet storage for binaries)
+                  '*.onnx',
+                  '*.onnx.data',
+                  '*.tq',
+                  'models/*',
+                  'models/**/*',
+                  'backend/models/*.index',
+                  'backend/models/*.npy',
+                  'backend/models/*.joblib',
+                  'backend/models/*.joblib.metadata.json',
+                  'backend/models/pipeline_manifest.json',
+                  'backend/models/onnx/*',
+                  # Large data directories
+                  'data/processed/*.parquet',
+                  'data/bronze/*',
+                  'data/silver/*',
+                  'data/gold/*',
+                  'data/manifests/*',
+                  'data/quality/*',
+                  # System binaries
+                  '.hadoop/*',
+                  # Database and logs
+                  '*.sqlite3',
+                  '*.log',
+                  '*.err',
+              ]
+          )
+          print('Uploading REVISION file explicitly...')
+          api.upload_file(
+              path_or_fileobj='REVISION',
+              path_in_repo='REVISION',
+              repo_id='pavanbadempet/movie-rec-api',
+              repo_type='space'
+          )
+          print('Upload complete!')
+          "

@@ -1,0 +1,89 @@
+name: Load Test (SLO Smoke)
+
+on:
+  # Run after a successful CI build on main
+  workflow_run:
+    workflows: ["APEX Universal Recommendation Engine CI/CD"]
+    branches: [ "main" ]
+    types: [ completed ]
+  # Allow manual full-load runs
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: 'Run in smoke mode (fast, 10 VUs, 30 s)?'
+        required: false
+        default: 'true'
+      base_url:
+        description: 'Target API base URL'
+        required: false
+        default: 'https://movie-recs-api-5qvy.onrender.com'
+
+jobs:
+  k6-smoke:
+    name: k6 SLO Smoke Test
+    runs-on: ubuntu-latest
+    # Only run when the triggering workflow succeeded (or on manual dispatch)
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install k6
+      run: |
+        sudo gpg -k
+        sudo gpg --no-default-keyring \
+          --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+          --keyserver hkp://keyserver.ubuntu.com:80 \
+          --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+        echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] \
+          https://dl.k6.io/deb stable main" \
+          | sudo tee /etc/apt/sources.list.d/k6.list
+        sudo apt-get update
+        sudo apt-get install -y k6
+
+    - name: Warm up Render gateway and Remote Recommender
+      env:
+        BASE_URL: ${{ github.event.inputs.base_url || 'https://movie-recs-api-5qvy.onrender.com' }}
+      run: |
+        echo "Warming up Render gateway health endpoint at $BASE_URL..."
+        for i in {1..30}; do
+          status_code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/health" || echo "failed")
+          echo "Gateway health warmup attempt $i: HTTP $status_code"
+          if [ "$status_code" = "200" ]; then
+            echo "Render gateway is warm!"
+            break
+          fi
+          sleep 10
+        done
+
+        echo "Warming up Remote Recommender via recommendations endpoint..."
+        for i in {1..30}; do
+          status_code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/v1/recommendations/id/550?top_k=1" || echo "failed")
+          echo "Remote recommender warmup attempt $i: HTTP $status_code"
+          if [ "$status_code" = "200" ]; then
+            echo "Remote recommender is warm and ready!"
+            break
+          fi
+          sleep 10
+        done
+
+    - name: Run k6 smoke test
+      env:
+        BASE_URL: ${{ github.event.inputs.base_url || 'https://movie-recs-api-5qvy.onrender.com' }}
+        NOVA_API_KEY: ${{ secrets.NOVA_API_KEY }}
+        SMOKE: ${{ github.event.inputs.smoke || 'true' }}
+      run: |
+        k6 run load-tests/recommendation_slo.js \
+          --env BASE_URL="$BASE_URL" \
+          --env API_KEY="$NOVA_API_KEY" \
+          --env SMOKE="$SMOKE" \
+          --out json=load-test-results.json
+
+    - name: Upload k6 results
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: k6-load-test-results
+        path: load-test-results.json
